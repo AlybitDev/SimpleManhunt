@@ -1,0 +1,5 @@
+# How many seconds the countdown lasts before a manhunt starts.
+countdown-seconds: 10
+
+# How many seconds to wait after a round ends before the fresh world is generated.
+reset-cooldown-seconds: 30
