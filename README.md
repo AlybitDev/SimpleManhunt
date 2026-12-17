@@ -30,17 +30,18 @@ Everyone joins as a **Hunter**, frozen in place. An operator opens a GUI, clicks
 
 ## Installation
 
-1. Build the plugin:
-
-   ```bash
-   ./gradlew build
-   ```
-
-   The jar is written to `build/libs/SimpleManhunt-1.0.0.jar`.
-
-2. Copy `build/libs/SimpleManhunt-1.0.0.jar` into your server's `plugins/` folder.
+1. Download `SimpleManhunt-1.0.0.jar` from the [latest release](https://github.com/AlybitDev/SimpleManhunt/releases/latest).
+2. Copy the jar into your server's `plugins/` folder.
 3. Start/restart the server. On the first start the plugin immediately prepares the first fresh round world set.
 4. Give operators the `simplemanhunt.admin` permission (it is granted to OPs by default).
+
+To build from source instead:
+
+```bash
+./gradlew build
+```
+
+The jar is written to `build/libs/SimpleManhunt-1.0.0.jar`.
 
 The jar is compiled against the Spigot 26.4 API and only uses APIs shared by Spigot and Paper, so the same jar runs on both.
 
