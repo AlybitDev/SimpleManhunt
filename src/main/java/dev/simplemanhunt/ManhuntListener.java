@@ -183,7 +183,8 @@ public final class ManhuntListener implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onDropItem(PlayerDropItemEvent event) {
-        if (game.isFrozen(event.getPlayer())) {
+        if (game.isFrozen(event.getPlayer())
+                || game.isTrackingCompass(event.getItemDrop().getItemStack())) {
             event.setCancelled(true);
         }
     }

@@ -48,6 +48,7 @@ public final class ManhuntGame {
     private final SimpleManhuntPlugin plugin;
     private final RoundWorldManager worlds;
     private final ManhuntGui gui;
+    private final TrackingCompass trackingCompass;
 
     /** Assigned roles. Anyone missing from this map defaults to HUNTER. */
     private final Map<UUID, Role> roles = new HashMap<>();
@@ -78,16 +79,22 @@ public final class ManhuntGame {
         this.plugin = plugin;
         this.worlds = worlds;
         this.gui = gui;
+        this.trackingCompass = new TrackingCompass(plugin, this);
         this.gui.attach(this);
     }
 
     public void initialize() {
         state = GameState.WAITING;
         freshWorldReady = true;
+        trackingCompass.start();
     }
 
     public boolean isFreshWorldReady() {
         return freshWorldReady;
+    }
+
+    public boolean isTrackingCompass(ItemStack item) {
+        return trackingCompass.isTrackingCompass(item);
     }
 
     // ------------------------------------------------------------------
@@ -370,6 +377,7 @@ public final class ManhuntGame {
 
     public void handleJoin(Player player) {
         UUID id = player.getUniqueId();
+        trackingCompass.handleJoin(player);
 
         if (state == GameState.COUNTDOWN || state == GameState.ACTIVE || state == GameState.COOLDOWN) {
             roundSpectators.add(id);
@@ -399,6 +407,7 @@ public final class ManhuntGame {
     public void handleQuit(Player player) {
         UUID id = player.getUniqueId();
         internalTeleports.remove(id);
+        trackingCompass.handleQuit(player);
 
         if (state == GameState.COUNTDOWN || state == GameState.ACTIVE) {
             if (roundSpectators.remove(id)) {
@@ -559,6 +568,7 @@ public final class ManhuntGame {
 
         state = GameState.COUNTDOWN;
         countdownRemaining = plugin.getCountdownSeconds();
+        trackingCompass.giveToHunters();
         broadcast("§eManhunt starting in §c" + countdownRemaining + " §eseconds! §7Teams are locked.");
         showCountdown(countdownRemaining);
 
@@ -619,6 +629,8 @@ public final class ManhuntGame {
             }
         }
 
+        trackingCompass.giveToHunters();
+
         int runners = getAliveRunners().size();
         int hunters = getHunters().size();
         broadcast("§a§lGO! §7The manhunt has begun. §9Hunters: " + hunters + " §8| §cRunners: " + runners);
@@ -634,6 +646,7 @@ public final class ManhuntGame {
     // ------------------------------------------------------------------
 
     public void handlePlayerDeath(PlayerDeathEvent event) {
+        trackingCompass.removeFromDrops(event.getDrops());
         if (state != GameState.ACTIVE && state != GameState.COOLDOWN) {
             return;
         }
@@ -647,6 +660,7 @@ public final class ManhuntGame {
         if (roundSpectators.contains(id) || !eliminatedRunners.add(id)) {
             return;
         }
+        trackingCompass.handleRunnerEliminated(player);
 
         if (state == GameState.ACTIVE) {
             int remaining = getAliveRunners().size();
@@ -697,6 +711,7 @@ public final class ManhuntGame {
             if (!shouldBeRoundSpectator(player)) {
                 return;
             }
+            trackingCompass.stripFrom(player);
             if (player.getGameMode() != GameMode.SPECTATOR) {
                 player.setGameMode(GameMode.SPECTATOR);
             }
@@ -737,6 +752,9 @@ public final class ManhuntGame {
                     player.setGameMode(GameMode.SURVIVAL);
                 }
                 applyIdentity(player);
+                if (state == GameState.COUNTDOWN || state == GameState.ACTIVE) {
+                    trackingCompass.handleRespawn(player);
+                }
             }
         });
     }
@@ -775,6 +793,7 @@ public final class ManhuntGame {
 
         World fromWorld = from.getWorld();
         PlayerTeleportEvent.TeleportCause cause = event.getCause();
+        boolean redirected = false;
 
         if (cause == PlayerTeleportEvent.TeleportCause.NETHER_PORTAL) {
             // The coordinates in 'to' are already scaled by vanilla for the
@@ -783,19 +802,27 @@ public final class ManhuntGame {
                 Location destination = to.clone();
                 destination.setWorld(current.nether());
                 event.setTo(destination);
+                redirected = true;
             } else if (fromWorld.equals(current.nether())) {
                 Location destination = to.clone();
                 destination.setWorld(current.overworld());
                 event.setTo(destination);
+                redirected = true;
             }
         } else if (cause == PlayerTeleportEvent.TeleportCause.END_PORTAL) {
             if (fromWorld.equals(current.overworld())) {
                 Location destination = to.clone();
                 destination.setWorld(current.end());
                 event.setTo(destination);
+                redirected = true;
             } else if (fromWorld.equals(current.end())) {
                 event.setTo(overworldSpawn());
+                redirected = true;
             }
+        }
+
+        if (redirected) {
+            trackingCompass.recordPortalEntry(event.getPlayer(), from);
         }
     }
 
@@ -831,6 +858,7 @@ public final class ManhuntGame {
     private void beginCooldown(String title, String subtitle, Sound sound) {
         state = GameState.COOLDOWN;
         cooldownRemaining = plugin.getResetCooldownSeconds();
+        trackingCompass.clearRound();
 
         for (Player player : Bukkit.getOnlinePlayers()) {
             player.sendTitle(title, subtitle + " §fResetting in §e" + cooldownRemaining + "s", 5, 50, 10);
@@ -871,6 +899,7 @@ public final class ManhuntGame {
         }
         state = GameState.RESETTING;
         cancelTasks();
+        trackingCompass.clearRound();
         broadcast("§7Generating a new world...");
 
         RoundWorlds next = null;
@@ -1028,6 +1057,7 @@ public final class ManhuntGame {
                 cancelTasks();
                 countdownRemaining = 0;
                 state = GameState.WAITING;
+                trackingCompass.clearRound();
 
                 // Anyone who joined during the aborted countdown was a
                 // spectator. Return them to normal lobby players so the
@@ -1137,6 +1167,7 @@ public final class ManhuntGame {
      */
     public void shutdown() {
         cancelTasks();
+        trackingCompass.shutdown();
         for (Player player : Bukkit.getOnlinePlayers()) {
             if (state == GameState.WAITING || state == GameState.COUNTDOWN || state == GameState.RESETTING) {
                 unfreezeSpeeds(player);
