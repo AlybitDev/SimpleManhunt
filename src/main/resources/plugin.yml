@@ -1,0 +1,16 @@
+name: SimpleManhunt
+version: '${version}'
+main: dev.simplemanhunt.SimpleManhuntPlugin
+api-version: '26.4'
+description: Manhunt teams, round countdown, spectator handling and automatic fresh-world resets.
+author: SimpleManhunt
+commands:
+  manhunt:
+    description: Open the manhunt team GUI or control the current manhunt.
+    usage: /manhunt [gui|start|stop|status|reset]
+    aliases: [mh]
+    permission: simplemanhunt.admin
+permissions:
+  simplemanhunt.admin:
+    description: Allows opening the manhunt GUI and controlling manhunt rounds.
+    default: op
