@@ -13,7 +13,7 @@ import java.util.Locale;
 public final class ManhuntCommand implements TabExecutor {
 
     public static final String PERMISSION = "simplemanhunt.admin";
-    private static final List<String> SUBCOMMANDS = List.of("gui", "start", "stop", "status");
+    private static final List<String> SUBCOMMANDS = List.of("gui", "start", "stop", "status", "reset");
 
     private final ManhuntGame game;
     private final ManhuntGui gui;
@@ -50,7 +50,8 @@ public final class ManhuntCommand implements TabExecutor {
             case "start" -> game.requestStart(sender);
             case "stop", "cancel" -> game.forceStop(sender);
             case "status", "info" -> game.sendStatus(sender);
-            default -> sender.sendMessage(ManhuntGame.PREFIX + "§cUsage: /" + label + " [gui|start|stop|status]");
+            case "reset" -> game.requestWorldReset(sender);
+            default -> sender.sendMessage(ManhuntGame.PREFIX + "§cUsage: /" + label + " [gui|start|stop|status|reset]");
         }
         return true;
     }

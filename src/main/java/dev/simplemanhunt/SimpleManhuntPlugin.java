@@ -48,6 +48,9 @@ public final class SimpleManhuntPlugin extends JavaPlugin {
         if (game != null) {
             game.shutdown();
         }
+        if (worlds != null) {
+            worlds.shutdown();
+        }
     }
 
     public ManhuntGui getGui() {

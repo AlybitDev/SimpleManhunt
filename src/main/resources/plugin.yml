@@ -7,7 +7,7 @@ author: SimpleManhunt
 commands:
   manhunt:
     description: Open the manhunt team GUI or control the current manhunt.
-    usage: /manhunt [gui|start|stop|status]
+    usage: /manhunt [gui|start|stop|status|reset]
     aliases: [mh]
     permission: simplemanhunt.admin
 permissions:

@@ -16,7 +16,9 @@ import org.bukkit.persistence.PersistentDataType;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -125,12 +127,35 @@ public final class ManhuntGui {
         if (uuidText == null) {
             return;
         }
-        try {
-            game.toggleRole(UUID.fromString(uuidText), viewer);
-        } catch (IllegalArgumentException ignored) {
-            // Malformed stored UUID; a refresh will rebuild the item.
-            refreshOpen();
+
+        if (!(top.getHolder() instanceof ManhuntGuiHolder holder)) {
+            return;
         }
+
+        // Resolve the click against the UUID that was actually rendered in this
+        // slot. A click that was clicked before a refresh can arrive after the
+        // inventory changed; comparing both the recorded UUID and the current
+        // item prevents it from toggling whoever moved into the slot.
+        UUID renderedPlayer = holder.getRenderedPlayer(rawSlot);
+        UUID currentItemPlayer;
+        try {
+            currentItemPlayer = UUID.fromString(uuidText);
+        } catch (IllegalArgumentException ex) {
+            refreshOpen();
+            return;
+        }
+
+        if (renderedPlayer == null || !renderedPlayer.equals(currentItemPlayer)) {
+            refreshOpen();
+            return;
+        }
+
+        if (Bukkit.getPlayer(renderedPlayer) == null) {
+            refreshOpen();
+            return;
+        }
+
+        game.toggleRole(renderedPlayer, viewer);
     }
 
     private void populate(Inventory inventory) {
@@ -144,12 +169,55 @@ public final class ManhuntGui {
         List<Player> players = new ArrayList<>(Bukkit.getOnlinePlayers());
         players.sort(Comparator.comparing(Player::getName, String.CASE_INSENSITIVE_ORDER));
 
-        int slot = 0;
-        for (Player target : players) {
-            if (slot >= HEAD_SLOTS) {
-                break;
+        ManhuntGuiHolder holder = inventory.getHolder() instanceof ManhuntGuiHolder guiHolder
+                ? guiHolder
+                : null;
+
+        if (holder == null) {
+            // Defensive fallback for an unexpected custom inventory.
+            int slot = 0;
+            for (Player target : players) {
+                if (slot >= HEAD_SLOTS) {
+                    break;
+                }
+                inventory.setItem(slot++, createHead(target));
             }
-            inventory.setItem(slot++, createHead(target));
+            inventory.setItem(INFO_SLOT, createInfoItem());
+            inventory.setItem(START_SLOT, createStartItem());
+            return;
+        }
+
+        Set<UUID> onlineIds = new HashSet<>();
+        for (Player target : players) {
+            onlineIds.add(target.getUniqueId());
+        }
+        holder.retainPlayers(onlineIds);
+        holder.clearRenderedPlayers();
+
+        Set<Integer> usedSlots = new HashSet<>(holder.assignedSlots());
+        for (Player target : players) {
+            UUID targetId = target.getUniqueId();
+            Integer assignedSlot = holder.getAssignedSlot(targetId);
+            int slot;
+
+            if (assignedSlot == null) {
+                slot = 0;
+                while (slot < HEAD_SLOTS && usedSlots.contains(slot)) {
+                    slot++;
+                }
+                if (slot >= HEAD_SLOTS) {
+                    // More than 45 online players: leave the remaining players
+                    // unassigned until a slot is freed by someone leaving.
+                    continue;
+                }
+                holder.assignSlot(targetId, slot);
+                usedSlots.add(slot);
+            } else {
+                slot = assignedSlot;
+            }
+
+            inventory.setItem(slot, createHead(target));
+            holder.recordRenderedPlayer(slot, targetId);
         }
 
         inventory.setItem(INFO_SLOT, createInfoItem());
@@ -226,7 +294,11 @@ public final class ManhuntGui {
 
         meta.setDisplayName("§b§lSimple Manhunt");
         List<String> lore = new ArrayList<>();
-        lore.add("§7State: §f" + stateLabel(game.getState()));
+        String stateText = stateLabel(game.getState());
+        if (game.getState() == GameState.WAITING && !game.isFreshWorldReady()) {
+            stateText = "World reset failed";
+        }
+        lore.add("§7State: §f" + stateText);
         lore.add("§7Round: §f#" + roundId);
         lore.add("§7Seed: §f" + seed);
         lore.add("");
@@ -252,10 +324,16 @@ public final class ManhuntGui {
 
         switch (game.getState()) {
             case WAITING -> {
-                name = "§a§lStart Manhunt";
-                lore.add("§7Click to start the countdown.");
-                lore.add("§7At least one " + ChatColor.RED + "Runner §7is required.");
-                startButton = true;
+                if (!game.isFreshWorldReady()) {
+                    name = "§c§lWorld Reset Failed";
+                    lore.add("§7A fresh world could not be generated.");
+                    lore.add("§7Run §e/manhunt reset §7to try again.");
+                } else {
+                    name = "§a§lStart Manhunt";
+                    lore.add("§7Click to start the countdown.");
+                    lore.add("§7At least one " + ChatColor.RED + "Runner §7is required.");
+                    startButton = true;
+                }
             }
             case COUNTDOWN -> {
                 name = "§e§lStarting in " + game.getCountdownRemaining() + "s";

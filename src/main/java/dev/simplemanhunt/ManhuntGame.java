@@ -42,6 +42,9 @@ public final class ManhuntGame {
     public static final String PREFIX = ChatColor.DARK_GRAY + "[" + ChatColor.AQUA + ChatColor.BOLD
             + "Manhunt" + ChatColor.DARK_GRAY + "] " + ChatColor.RESET;
 
+    private static final int TELEPORT_RETRY_ATTEMPTS = 20;
+    private static final long TELEPORT_RETRY_DELAY_TICKS = 2L;
+
     private final SimpleManhuntPlugin plugin;
     private final RoundWorldManager worlds;
     private final ManhuntGui gui;
@@ -62,6 +65,15 @@ public final class ManhuntGame {
     private BukkitTask countdownTask;
     private BukkitTask cooldownTask;
 
+    /** False only when a reset failed and the old world had to be reused. */
+    private boolean freshWorldReady = true;
+    /** Target world set while players are being moved during RESETTING. */
+    private RoundWorlds pendingResetRound;
+    /** True when the pending reset could not create a new world and reuses the current one. */
+    private boolean pendingResetUsesExistingWorld;
+    private int resetAttempt;
+    private BukkitTask resetRetryTask;
+
     public ManhuntGame(SimpleManhuntPlugin plugin, RoundWorldManager worlds, ManhuntGui gui) {
         this.plugin = plugin;
         this.worlds = worlds;
@@ -71,6 +83,11 @@ public final class ManhuntGame {
 
     public void initialize() {
         state = GameState.WAITING;
+        freshWorldReady = true;
+    }
+
+    public boolean isFreshWorldReady() {
+        return freshWorldReady;
     }
 
     // ------------------------------------------------------------------
@@ -187,14 +204,68 @@ public final class ManhuntGame {
         player.setPlayerListName(coloredName);
     }
 
-    public void teleportInternal(Player player, Location destination) {
+    /**
+     * Teleports a player on behalf of the plugin, bypassing the freeze guard.
+     *
+     * @return true if Bukkit reports that the teleport succeeded
+     */
+    public boolean teleportInternal(Player player, Location destination) {
         UUID id = player.getUniqueId();
         internalTeleports.add(id);
         try {
-            player.teleport(destination);
+            return player.teleport(destination);
         } finally {
             internalTeleports.remove(id);
         }
+    }
+
+    private boolean isInCurrentRoundOverworld(Player player) {
+        RoundWorlds current = worlds.getCurrent();
+        return current != null && current.overworld() != null && player.getWorld().equals(current.overworld());
+    }
+
+    /**
+     * Teleports a player to the current round overworld. If another plugin
+     * cancels the teleport, retries a few times instead of pretending the
+     * placement succeeded.
+     */
+    private void placeInOverworldOrRetry(Player player, Location destination, String context) {
+        if (teleportInternal(player, destination) || isInCurrentRoundOverworld(player)) {
+            return;
+        }
+        plugin.getLogger().warning("Could not teleport " + player.getName() + " to the round world (" + context + "). Retrying.");
+        scheduleTeleportRetry(player, destination.clone(), context, 1);
+    }
+
+    private void scheduleTeleportRetry(Player player, Location destination, String context, int attempt) {
+        if (attempt > TELEPORT_RETRY_ATTEMPTS) {
+            plugin.getLogger().severe("Giving up teleporting " + player.getName() + " after "
+                    + TELEPORT_RETRY_ATTEMPTS + " attempts (" + context + ").");
+            if (player.isOnline()) {
+                message(player, "§cCould not teleport you into the manhunt world (" + context
+                        + "). Please reconnect or contact an operator.");
+            }
+            return;
+        }
+
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (!player.isOnline()) {
+                return;
+            }
+            if (state == GameState.RESETTING) {
+                // The reset flow re-places every online player once it finishes.
+                return;
+            }
+            RoundWorlds current = worlds.getCurrent();
+            if (current == null || destination.getWorld() == null || !destination.getWorld().equals(current.overworld())) {
+                // The destination belongs to a retired round; drop the stale retry.
+                return;
+            }
+            if (teleportInternal(player, destination) || isInCurrentRoundOverworld(player)) {
+                return;
+            }
+            scheduleTeleportRetry(player, destination, context, attempt + 1);
+        }, TELEPORT_RETRY_DELAY_TICKS);
     }
 
     public void freeze(Player player) {
@@ -255,13 +326,23 @@ public final class ManhuntGame {
         player.setHealth(Math.max(1.0, maxHealth));
     }
 
+    /**
+     * Places a player in the waiting lobby without destroying their saved
+     * inventory, experience or effects. State is only reset when an operator
+     * explicitly starts a round or when the round-world reset happens.
+     */
     private void prepareWaitingPlayer(Player player, boolean showTitle) {
         if (player.isDead()) {
             player.spigot().respawn();
         }
-        resetPlayerState(player);
-        teleportInternal(player, overworldSpawn());
+        if (player.getGameMode() != GameMode.SURVIVAL) {
+            player.setGameMode(GameMode.SURVIVAL);
+        }
+        player.setFireTicks(0);
+        player.setFallDistance(0f);
+        player.setVelocity(new Vector(0, 0, 0));
         freeze(player);
+        placeInOverworldOrRetry(player, overworldSpawn(), "lobby placement");
         applyIdentity(player);
 
         if (showTitle) {
@@ -269,11 +350,16 @@ public final class ManhuntGame {
         }
     }
 
+    /**
+     * Turns a mid-round joiner into a spectator without clearing their saved
+     * inventory, experience or effects.
+     */
     private void makeRoundSpectator(Player player, String subtitle) {
-        resetPlayerState(player);
-        player.setGameMode(GameMode.SPECTATOR);
-        teleportInternal(player, overworldSpawn());
+        if (player.getGameMode() != GameMode.SPECTATOR) {
+            player.setGameMode(GameMode.SPECTATOR);
+        }
         unfreezeSpeeds(player);
+        placeInOverworldOrRetry(player, overworldSpawn(), "spectator placement");
         applyIdentity(player);
         player.sendTitle("§7§lSPECTATOR", "§7" + subtitle, 10, 50, 10);
     }
@@ -290,6 +376,15 @@ public final class ManhuntGame {
             eliminatedRunners.remove(id);
             makeRoundSpectator(player, "You joined while the manhunt was in progress.");
             plugin.getLogger().info(player.getName() + " joined mid-round as a spectator.");
+        } else if (state == GameState.RESETTING && pendingResetRound != null) {
+            roundSpectators.remove(id);
+            eliminatedRunners.remove(id);
+            if (!placePlayerForReset(player, pendingResetRound, true) && resetRetryTask == null) {
+                resetRetryTask = Bukkit.getScheduler().runTaskLater(
+                        plugin, this::attemptResetPlacement, TELEPORT_RETRY_DELAY_TICKS);
+            }
+            gui.refreshOpenNextTick();
+            return;
         } else {
             // WAITING: everyone defaults to Hunter. Roles chosen by the operator
             // earlier in the lobby are kept if a player reconnects before the start.
@@ -389,6 +484,10 @@ public final class ManhuntGame {
             }
         }
 
+        if (!freshWorldReady) {
+            message(actor, "§cThe last world reset failed, so no fresh world is ready. Run §e/manhunt reset§c to try again.");
+            return false;
+        }
         if (Bukkit.getOnlinePlayers().isEmpty()) {
             message(actor, "§cNo players are online.");
             return false;
@@ -397,8 +496,48 @@ public final class ManhuntGame {
             message(actor, "§cAssign at least one runner in the GUI (§e/manhunt gui§c) before starting.");
             return false;
         }
+        if (!ensurePlayersInRoundWorld(actor)) {
+            return false;
+        }
 
         startCountdown();
+        return true;
+    }
+
+    public void requestWorldReset(CommandSender actor) {
+        if (state != GameState.WAITING) {
+            message(actor, "§cA fresh world can only be generated while waiting for a manhunt to start.");
+            return;
+        }
+        message(actor, "§eRegenerating the round world and resetting teams...");
+        resetRound();
+    }
+
+    /**
+     * Validates that every online player can actually be placed in the current
+     * round overworld before the countdown resets their state. A teleport
+     * cancelled by another plugin must not result in starting a round where a
+     * player is still stranded in the lobby/default world.
+     */
+    private boolean ensurePlayersInRoundWorld(CommandSender actor) {
+        RoundWorlds current = worlds.getCurrent();
+        if (current == null || current.overworld() == null) {
+            message(actor, "§cNo round world is loaded.");
+            return false;
+        }
+
+        Location spawn = spawnOf(current.overworld());
+        for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
+            if (player.getWorld().equals(current.overworld())) {
+                continue;
+            }
+            freeze(player);
+            if (!teleportInternal(player, spawn)) {
+                message(actor, "§cCould not move §e" + player.getName()
+                        + "§c into the round world. Try again or check other plugins.");
+                return false;
+            }
+        }
         return true;
     }
 
@@ -406,17 +545,14 @@ public final class ManhuntGame {
         cancelTasks();
         lastWinner = null;
 
-        // Players were already placed at the round spawn and frozen when they
-        // joined or when the world reset. Do not teleport or clear inventories
-        // again here: on Spigot a teleport/game-mode change would close the
-        // operator's open team GUI right as the countdown starts.
+        // The operator explicitly starts the round now, so this is the point
+        // where participants get a clean inventory/health/effects state. Lobby
+        // joins and mid-round spectator joins intentionally do not wipe state.
         for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
             if (player.isDead()) {
                 player.spigot().respawn();
             }
-            if (player.getGameMode() != GameMode.SURVIVAL) {
-                player.setGameMode(GameMode.SURVIVAL);
-            }
+            resetPlayerState(player);
             freeze(player);
             applyIdentity(player);
         }
@@ -564,9 +700,9 @@ public final class ManhuntGame {
             if (player.getGameMode() != GameMode.SPECTATOR) {
                 player.setGameMode(GameMode.SPECTATOR);
             }
-            teleportInternal(player, overworldSpawn());
-            applyIdentity(player);
             unfreezeSpeeds(player);
+            placeInOverworldOrRetry(player, overworldSpawn(), "spectator placement");
+            applyIdentity(player);
         });
     }
 
@@ -735,21 +871,39 @@ public final class ManhuntGame {
         }
         state = GameState.RESETTING;
         cancelTasks();
+        broadcast("§7Generating a new world...");
 
         RoundWorlds next = null;
-        try {
-            next = worlds.createFreshRound();
-        } catch (RuntimeException ex) {
-            plugin.getLogger().log(Level.SEVERE,
-                    "Could not generate a new world; resetting teams in the current world instead.", ex);
+        RuntimeException lastFailure = null;
+        for (int attempt = 1; attempt <= 2 && next == null; attempt++) {
+            try {
+                next = worlds.createFreshRound();
+            } catch (RuntimeException ex) {
+                lastFailure = ex;
+                plugin.getLogger().log(Level.SEVERE,
+                        "World generation attempt " + attempt + " of 2 failed.", ex);
+            }
         }
+
+        boolean reuseExisting = next == null;
         RoundWorlds target = next != null ? next : worlds.getCurrent();
         if (target == null) {
-            plugin.getLogger().severe("No round world is available. Disabling SimpleManhunt.");
+            plugin.getLogger().log(Level.SEVERE,
+                    "No round world is available. Disabling SimpleManhunt.", lastFailure);
             plugin.getServer().getPluginManager().disablePlugin(plugin);
             return;
         }
 
+        if (reuseExisting) {
+            plugin.getLogger().log(Level.SEVERE,
+                    "Falling back to the existing world. Round starts will be disabled until /manhunt reset succeeds.",
+                    lastFailure);
+        }
+
+        pendingResetRound = target;
+        pendingResetUsesExistingWorld = reuseExisting;
+        freshWorldReady = false;
+        resetAttempt = 0;
         roles.clear();
         eliminatedRunners.clear();
         roundSpectators.clear();
@@ -757,28 +911,106 @@ public final class ManhuntGame {
         countdownRemaining = 0;
         cooldownRemaining = 0;
 
-        for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
-            if (player.isDead()) {
-                try {
-                    player.spigot().respawn();
-                } catch (RuntimeException ex) {
-                    plugin.getLogger().log(Level.WARNING, "Could not respawn " + player.getName() + " during reset", ex);
-                }
-            }
-            resetPlayerState(player);
-            teleportInternal(player, spawnOf(target.overworld()));
-            freeze(player);
-            applyIdentity(player);
-            player.sendTitle("§b§lNEW MANHUNT", "§7Everyone is a Hunter. Waiting for an operator...", 10, 50, 10);
-            player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.8f, 1f);
+        attemptResetPlacement();
+    }
+
+    /**
+     * Moves every online player into the pending round world. If a teleport is
+     * cancelled, retries instead of publishing the new round while players are
+     * still stranded in the old one.
+     */
+    private void attemptResetPlacement() {
+        resetRetryTask = null;
+        if (state != GameState.RESETTING || pendingResetRound == null) {
+            return;
         }
 
-        if (next != null) {
-            worlds.activateAndRetire(next);
+        resetAttempt++;
+        List<Player> failed = new ArrayList<>();
+        for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
+            if (!placePlayerForReset(player, pendingResetRound, true)) {
+                failed.add(player);
+            }
+        }
+
+        if (failed.isEmpty()) {
+            finishReset(pendingResetRound);
+            return;
+        }
+
+        if (resetAttempt == 1 || resetAttempt % 20 == 0) {
+            plugin.getLogger().warning("Could not move " + failed.size()
+                    + " player(s) into the pending round world yet (attempt " + resetAttempt + "). Retrying.");
+        }
+        if (resetAttempt == 1) {
+            for (Player player : failed) {
+                message(player, "§eWaiting for the server to allow teleporting you into the new world...");
+            }
+        }
+
+        resetRetryTask = Bukkit.getScheduler().runTaskLater(
+                plugin, this::attemptResetPlacement, TELEPORT_RETRY_DELAY_TICKS);
+    }
+
+    private boolean placePlayerForReset(Player player, RoundWorlds target, boolean resetState) {
+        if (player.isDead()) {
+            try {
+                player.spigot().respawn();
+            } catch (RuntimeException ex) {
+                plugin.getLogger().log(Level.WARNING,
+                        "Could not respawn " + player.getName() + " during reset", ex);
+            }
+        }
+
+        if (resetState) {
+            resetPlayerState(player);
+        } else if (player.getGameMode() != GameMode.SURVIVAL) {
+            player.setGameMode(GameMode.SURVIVAL);
+        }
+
+        Location spawn = spawnOf(target.overworld());
+        boolean teleported = teleportInternal(player, spawn);
+        freeze(player);
+        applyIdentity(player);
+
+        // If the player is already inside the destination overworld, a
+        // cancelled redundant teleport does not leave them stranded.
+        return teleported || player.getWorld().equals(target.overworld());
+    }
+
+    private void finishReset(RoundWorlds target) {
+        boolean fresh = !pendingResetUsesExistingWorld;
+        pendingResetRound = null;
+        pendingResetUsesExistingWorld = false;
+        resetAttempt = 0;
+        cancelResetRetryTask();
+
+        if (fresh) {
+            freshWorldReady = true;
+            worlds.activateAndRetire(target);
+        } else {
+            freshWorldReady = false;
         }
 
         state = GameState.WAITING;
-        broadcast("§aA new world has been generated! §7Round §f#" + target.roundId() + " §7Seed: §f" + target.seed());
+        for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
+            freeze(player);
+            applyIdentity(player);
+            if (fresh) {
+                player.sendTitle("§b§lNEW MANHUNT", "§7Everyone is a Hunter. Waiting for an operator...", 10, 50, 10);
+                player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 0.8f, 1f);
+            } else {
+                player.sendTitle("§c§lWORLD RESET FAILED",
+                        "§7Existing world reused. Run /manhunt reset to try again.", 10, 70, 10);
+            }
+        }
+
+        if (fresh) {
+            broadcast("§aA new world has been generated! §7Round §f#" + target.roundId() + " §7Seed: §f" + target.seed());
+        } else {
+            broadcast("§cCould not generate a new world! §7Teams were reset in the existing world (Round #"
+                    + target.roundId() + "). Run §e/manhunt reset§7 to try again.");
+        }
         gui.refreshOpen();
     }
 
@@ -806,8 +1038,11 @@ public final class ManhuntGame {
 
                 for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
                     if (previousSpectators.contains(player.getUniqueId())) {
-                        resetPlayerState(player);
-                        teleportInternal(player, overworldSpawn());
+                        if (player.getGameMode() != GameMode.SURVIVAL) {
+                            player.setGameMode(GameMode.SURVIVAL);
+                        }
+                        freeze(player);
+                        placeInOverworldOrRetry(player, overworldSpawn(), "countdown cancellation placement");
                     }
                     applyIdentity(player);
                     freeze(player);
@@ -842,8 +1077,15 @@ public final class ManhuntGame {
                 : aliveRunners.stream().map(this::displayName).collect(Collectors.joining("§7, "));
 
         switch (state) {
-            case WAITING -> message(sender, "§7Lobby: §9" + getHunters().size() + " Hunters §8| §c"
-                    + aliveRunners.size() + " Runners §8| §7Use §e/manhunt gui§7 to pick teams.");
+            case WAITING -> {
+                if (!freshWorldReady) {
+                    message(sender, "§cThe last world reset failed and the existing world was reused. "
+                            + "Run §e/manhunt reset§c to generate a fresh world before starting.");
+                } else {
+                    message(sender, "§7Lobby: §9" + getHunters().size() + " Hunters §8| §c"
+                            + aliveRunners.size() + " Runners §8| §7Use §e/manhunt gui§7 to pick teams.");
+                }
+            }
             case COUNTDOWN -> message(sender, "§eCountdown: §c" + countdownRemaining + "s §8| §cRunners: "
                     + runnerNames);
             case ACTIVE -> message(sender, "§aActive §8| §cAlive runners (" + aliveRunners.size() + "): "
@@ -876,9 +1118,17 @@ public final class ManhuntGame {
         }
     }
 
+    private void cancelResetRetryTask() {
+        if (resetRetryTask != null) {
+            resetRetryTask.cancel();
+            resetRetryTask = null;
+        }
+    }
+
     private void cancelTasks() {
         cancelCountdownTask();
         cancelCooldownTask();
+        cancelResetRetryTask();
     }
 
     /**

@@ -6,20 +6,25 @@ import org.bukkit.World;
 import org.bukkit.WorldCreator;
 import org.bukkit.WorldType;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.scheduler.BukkitTask;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -27,18 +32,33 @@ import java.util.regex.Pattern;
 /**
  * Creates a brand-new overworld/nether/end world set for every manhunt round and
  * removes the previous round's worlds once nobody is inside them anymore.
+ *
+ * <p>Folder deletion is deliberately strict: a folder is only removed if it
+ * carries the marker file written by this plugin when the world was created and
+ * it is not currently loaded. Failed unloads/deletions stay queued and are
+ * retried during the running server session.</p>
  */
 public final class RoundWorldManager {
 
     public static final String WORLD_PREFIX = "smh_round_";
+    private static final String OWNERSHIP_MARKER = ".simplemanhunt-round-world";
     private static final Pattern ROUND_DIRECTORY = Pattern.compile("^smh_round_(\\d+)(?:_nether|_end)?$");
+    private static final long CLEANUP_RETRY_TICKS = 100L;
 
     private final SimpleManhuntPlugin plugin;
     private final File stateFile;
     private final SecureRandom random = new SecureRandom();
 
+    /** Worlds that could not be unloaded yet (main-thread access only). */
+    private final List<World> pendingUnloads = new ArrayList<>();
+    /** Owned folders waiting to be deleted successfully. */
+    private final Set<Path> pendingDeletes = ConcurrentHashMap.newKeySet();
+    /** Folders whose asynchronous deletion is currently running. */
+    private final Set<Path> deletingPaths = ConcurrentHashMap.newKeySet();
+
     private int lastRoundId;
     private RoundWorlds current;
+    private BukkitTask cleanupTask;
 
     public RoundWorldManager(SimpleManhuntPlugin plugin) {
         this.plugin = plugin;
@@ -46,8 +66,8 @@ public final class RoundWorldManager {
     }
 
     /**
-     * Loads the round counter, deletes leftover round worlds from an earlier server
-     * run, and creates the first fresh world set for this run.
+     * Loads the round counter, queues leftover plugin-owned round worlds from an
+     * earlier server run for deletion, and creates the first fresh world set.
      */
     public void initialize() {
         loadState();
@@ -59,6 +79,15 @@ public final class RoundWorldManager {
         }
 
         current = createFreshRound();
+        cleanupTask = plugin.getServer().getScheduler().runTaskTimer(
+                plugin, this::processPendingCleanup, CLEANUP_RETRY_TICKS, CLEANUP_RETRY_TICKS);
+    }
+
+    public void shutdown() {
+        if (cleanupTask != null) {
+            cleanupTask.cancel();
+            cleanupTask = null;
+        }
     }
 
     public RoundWorlds getCurrent() {
@@ -108,6 +137,21 @@ public final class RoundWorldManager {
             throw new IllegalStateException("Server returned null while creating world '" + name + "'");
         }
 
+        Path folder = normalize(world.getWorldFolder().toPath());
+        try {
+            Files.createDirectories(folder);
+            Files.writeString(
+                    folder.resolve(OWNERSHIP_MARKER),
+                    name + System.lineSeparator(),
+                    StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE);
+        } catch (IOException ex) {
+            discardPartial(world);
+            throw new IllegalStateException("Could not write ownership marker for world '" + name + "'", ex);
+        }
+
         if (environment == World.Environment.THE_END) {
             prepareEndArrivalPlatform(world);
         }
@@ -133,7 +177,10 @@ public final class RoundWorldManager {
     }
 
     /**
-     * Makes the freshly created round current and unloads/deletes the old one.
+     * Makes the freshly created round current and schedules retirement of the
+     * old one. Retirement is tracked until every world is unloaded and every
+     * owned folder is deleted, and is retried on a timer if an unload or delete
+     * fails.
      */
     public void activateAndRetire(RoundWorlds next) {
         RoundWorlds old = current;
@@ -156,19 +203,29 @@ public final class RoundWorldManager {
         }
 
         String name = world.getName();
-        File folder = world.getWorldFolder();
+        Path folder = normalize(world.getWorldFolder().toPath());
+        World loaded = Bukkit.getWorld(name);
 
-        if (!Bukkit.unloadWorld(world, false)) {
-            plugin.getLogger().warning("Could not unload old round world '" + name + "'. Its folder was left on disk.");
+        if (loaded == null) {
+            queueOwnedDelete(folder, name);
             return;
         }
 
-        deleteLater(folder.toPath());
+        if (!Bukkit.unloadWorld(loaded, false)) {
+            plugin.getLogger().warning("Could not unload old round world '" + name + "'. It will be retried.");
+            if (!pendingUnloads.contains(loaded)) {
+                pendingUnloads.add(loaded);
+            }
+            return;
+        }
+
+        queueOwnedDelete(folder, name);
     }
 
     /**
      * Removes a half-created world synchronously. This only happens if world
-     * creation failed partway through.
+     * creation failed partway through, so the world is known to belong to this
+     * plugin even if its marker was not written yet.
      */
     private void discardPartial(World world) {
         if (world == null) {
@@ -184,27 +241,112 @@ public final class RoundWorldManager {
         }
     }
 
-    private void deleteLater(Path directory) {
+    /**
+     * Queues a folder for deletion only if it carries this plugin's ownership
+     * marker matching the expected world name.
+     */
+    private void queueOwnedDelete(Path folder, String expectedWorldName) {
+        Path normalized = normalize(folder);
+        if (!isOwnedRoundFolder(normalized, expectedWorldName)) {
+            plugin.getLogger().warning("Refusing to delete world folder '" + normalized
+                    + "' because it does not carry a matching SimpleManhunt ownership marker.");
+            return;
+        }
+
+        pendingDeletes.add(normalized);
+        if (!isLoadedWorldFolder(normalized)) {
+            startDelete(normalized);
+        }
+    }
+
+    private void startDelete(Path directory) {
+        Path normalized = normalize(directory);
+        if (!deletingPaths.add(normalized)) {
+            return;
+        }
+
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
-                deleteRecursively(directory);
+                if (!Files.exists(normalized)) {
+                    pendingDeletes.remove(normalized);
+                    return;
+                }
+                String expectedName = normalized.getFileName().toString();
+                if (!isOwnedRoundFolder(normalized, expectedName)) {
+                    plugin.getLogger().warning("Skipping deletion of unowned folder '" + normalized + "'.");
+                    pendingDeletes.remove(normalized);
+                    return;
+                }
+                deleteRecursively(normalized);
+                pendingDeletes.remove(normalized);
             } catch (IOException ex) {
-                plugin.getLogger().log(Level.WARNING, "Could not delete old world folder " + directory, ex);
+                plugin.getLogger().log(Level.WARNING,
+                        "Could not delete old world folder '" + normalized + "'. It will be retried.", ex);
+            } finally {
+                deletingPaths.remove(normalized);
             }
         });
     }
 
     /**
+     * Timer task that retries failed unloads and deletions for retired worlds.
+     */
+    private void processPendingCleanup() {
+        if (!pendingUnloads.isEmpty()) {
+            Iterator<World> iterator = pendingUnloads.iterator();
+            while (iterator.hasNext()) {
+                World queued = iterator.next();
+                String name = queued.getName();
+                Path folder = normalize(queued.getWorldFolder().toPath());
+                World loaded = Bukkit.getWorld(name);
+
+                if (loaded == null) {
+                    iterator.remove();
+                    queueOwnedDelete(folder, name);
+                    continue;
+                }
+                if (!loaded.getPlayers().isEmpty()) {
+                    continue;
+                }
+                if (Bukkit.unloadWorld(loaded, false)) {
+                    iterator.remove();
+                    queueOwnedDelete(folder, name);
+                }
+            }
+        }
+
+        if (!pendingDeletes.isEmpty()) {
+            for (Path directory : new ArrayList<>(pendingDeletes)) {
+                if (deletingPaths.contains(directory)) {
+                    continue;
+                }
+                if (isLoadedWorldFolder(directory)) {
+                    continue;
+                }
+                String expectedName = directory.getFileName().toString();
+                if (!isOwnedRoundFolder(directory, expectedName)) {
+                    plugin.getLogger().warning("Dropping deletion request for unowned folder '" + directory + "'.");
+                    pendingDeletes.remove(directory);
+                    continue;
+                }
+                startDelete(directory);
+            }
+        }
+    }
+
+    /**
      * Looks for world folders left behind by a crash or an unclean shutdown.
      * Both the classic Spigot layout and Paper 26.x's per-dimension layout are
-     * scanned. Loaded worlds are never touched.
+     * scanned. Only plugin-owned folders (identified by the marker file) are
+     * ever queued for deletion; matching folders without a marker are ignored
+     * and simply reserve their round ID so a new world never collides with them.
      */
     private int cleanupStaleWorlds() {
         Set<Path> scanRoots = new LinkedHashSet<>();
-        scanRoots.add(Bukkit.getWorldContainer().toPath().toAbsolutePath().normalize());
+        scanRoots.add(normalize(Bukkit.getWorldContainer().toPath()));
 
         for (World world : Bukkit.getWorlds()) {
-            Path parent = world.getWorldFolder().toPath().toAbsolutePath().normalize().getParent();
+            Path parent = normalize(world.getWorldFolder().toPath()).getParent();
             if (parent != null) {
                 scanRoots.add(parent);
             }
@@ -234,7 +376,17 @@ public final class RoundWorldManager {
                     if (Bukkit.getWorld(directoryName) != null) {
                         continue;
                     }
-                    staleDirectories.add(child.toAbsolutePath().normalize());
+
+                    Path normalized = normalize(child);
+                    if (!isOwnedRoundFolder(normalized, directoryName)) {
+                        plugin.getLogger().info("Skipping folder '" + directoryName
+                                + "': it matches the round naming pattern but has no SimpleManhunt ownership marker.");
+                        continue;
+                    }
+                    if (isLoadedWorldFolder(normalized)) {
+                        continue;
+                    }
+                    staleDirectories.add(normalized);
                 }
             } catch (IOException ex) {
                 plugin.getLogger().log(Level.WARNING, "Could not scan " + root + " for old round worlds", ex);
@@ -249,10 +401,40 @@ public final class RoundWorldManager {
         }
 
         for (Path directory : staleDirectories) {
-            plugin.getLogger().info("Removing stale manhunt world folder " + directory.getFileName());
-            deleteLater(directory);
+            plugin.getLogger().info("Queuing stale manhunt world folder for deletion: " + directory.getFileName());
+            pendingDeletes.add(directory);
+            startDelete(directory);
         }
         return highestId;
+    }
+
+    private boolean isOwnedRoundFolder(Path directory, String expectedWorldName) {
+        if (directory == null) {
+            return false;
+        }
+        Path marker = directory.resolve(OWNERSHIP_MARKER);
+        if (!Files.isRegularFile(marker)) {
+            return false;
+        }
+        try {
+            return Files.readString(marker, StandardCharsets.UTF_8).trim().equals(expectedWorldName);
+        } catch (IOException ex) {
+            return false;
+        }
+    }
+
+    private boolean isLoadedWorldFolder(Path directory) {
+        Path normalized = normalize(directory);
+        for (World world : Bukkit.getWorlds()) {
+            if (normalize(world.getWorldFolder().toPath()).equals(normalized)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Path normalize(Path path) {
+        return path.toAbsolutePath().normalize();
     }
 
     private static int parseRoundId(String raw, int fallback) {
