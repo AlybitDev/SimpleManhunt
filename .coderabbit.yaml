@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit configuration for SimpleManhunt.
+# Review every code/config file in pull requests, with extra guidance for the
+# Paper/Spigot 26.4 plugin sources.
+language: "en-US"
+inheritance: false
+early_access: false
+
+reviews:
+  profile: "assertive"
+  high_level_summary: true
+  high_level_summary_placeholder: "@coderabbitai summary"
+  high_level_summary_in_walkthrough: true
+  review_status: true
+  review_details: true
+  collapse_walkthrough: false
+  sequence_diagrams: true
+  estimate_code_review_effort: true
+  poem: false
+
+  # No exclusions: include every file in the PR (CodeRabbit still skips
+  # binaries and files it cannot parse automatically).
+  path_filters:
+    - "**/*"
+
+  path_instructions:
+    - path: "src/main/java/**/*.java"
+      instructions: |
+        This is a Paper/Spigot 26.4 Minecraft manhunt plugin compiled against the Spigot API.
+
+        Review for:
+        - Paper + Spigot compatibility: flag Paper-only APIs used without a guard; the same jar must run on both.
+        - Thread safety: no Bukkit world/player/inventory mutations from async tasks or the async chat event; watch for unsynchronized access to game state collections.
+        - Event handling: missing event cancellation, stale inventory slot mapping, GUI item take/duplication bugs, and freeze bypasses (movement, teleport, portal, damage, interaction).
+        - Round state machine: correct behavior for joins/quits during WAITING, COUNTDOWN, ACTIVE and COOLDOWN; runner elimination; hunter respawn; last-runner/quit/dragon win conditions; task cancellation and timer off-by-one errors.
+        - World lifecycle: creating the new world set before retiring the old one, never deleting a loaded world, handling cleanup failures, portal redirection staying inside the current round worlds, and the End arrival platform.
+        - Player state resets: inventory, health, effects, game mode, flight, walk/fly speed, fire, fall distance and respawn location.
+        - Edge cases where a GUI refresh or GameMode change could close the operator's inventory on Spigot.
+    - path: "src/main/resources/**"
+      instructions: |
+        Verify plugin.yml is valid for both Paper and Spigot 26.4: main class, api-version 26.4, command aliases/usage, permission default, and config.yml defaults/comments.
+    - path: "build.gradle.kts"
+      instructions: |
+        Check Java 25 release/toolchain settings, Spigot snapshot repository scoping, and that the Spigot API dependency remains compileOnly.
+    - path: "README.md"
+      instructions: |
+        Check that documented commands, permissions, GUI behavior, world-reset behavior and configuration match the implementation.
+
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: true
+    base_branches:
+      - ".*"
+
+chat:
+  auto_reply: true
